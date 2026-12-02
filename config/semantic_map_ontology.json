@@ -1,0 +1,32 @@
+{
+  "_note": "Same layout as the class JSON in Jaime's Go2 pipeline: id, prompts, color, traversability. Prompts are the paper's RELLIS-3D library (Table 3). ' . ' joins terms into one query (aggregation); several strings = separate queries (addition). Matched to scene.json by name, so ids here are only used for colors/ordering. traversability (0 = avoid, 1 = best) and mu: FIRST-GUESS values for a small wheeled robot (2026-11-26, see 01 Feature Fusion Pipeline): trails/paved best, grass ok, gravel loose, mud/puddle/rubble avoid, bush near-obstacle. Not measured; to be replaced by Jaime's values or the robot's own slip/vibration data (stage 03). The paper doesn't publish its values. traversability 0 = obstacle. Object classes (bench, car, table, sign, door, wall, trash can, plus RELLIS tree/building/vehicle/person) are goal targets: traversability 0 so the planner goes around them, not through.",
+  "classes": [
+    {"id": 1, "name": "dirt", "prompts": ["trail . path . tracks"], "color": [108, 64, 20], "traversability": 0.9, "mu": 0.5},
+    {"id": 3, "name": "grass", "prompts": ["grass . lawn"], "color": [0, 102, 0], "traversability": 0.75, "mu": 0.35},
+    {"id": 4, "name": "tree", "prompts": ["tree . branches"], "color": [0, 255, 0], "traversability": 0.0, "mu": null},
+    {"id": 5, "name": "pole", "prompts": ["pole . post"], "color": [0, 153, 153], "traversability": 0.0, "mu": null},
+    {"id": 6, "name": "water", "prompts": ["water"], "color": [0, 128, 255], "traversability": 0.0, "mu": 0.1},
+    {"id": 7, "name": "sky", "prompts": ["sky"], "color": [0, 0, 255], "traversability": null, "mu": null},
+    {"id": 8, "name": "vehicle", "prompts": ["vehicle"], "color": [255, 255, 0], "traversability": 0.0, "mu": null},
+    {"id": 10, "name": "asphalt", "prompts": ["asphalt . blacktop"], "color": [64, 64, 64], "traversability": 1.0, "mu": 0.7},
+    {"id": 12, "name": "building", "prompts": ["building . house"], "color": [255, 0, 0], "traversability": 0.0, "mu": null},
+    {"id": 15, "name": "log", "prompts": ["log . wood"], "color": [102, 0, 0], "traversability": 0.0, "mu": null},
+    {"id": 17, "name": "person", "prompts": ["person"], "color": [204, 153, 255], "traversability": 0.0, "mu": null},
+    {"id": 18, "name": "fence", "prompts": ["fence"], "color": [102, 0, 204], "traversability": 0.0, "mu": null},
+    {"id": 19, "name": "bush", "prompts": ["bush . shrub"], "color": [255, 153, 204], "traversability": 0.1, "mu": null},
+    {"id": 23, "name": "concrete", "prompts": ["concrete"], "color": [170, 170, 170], "traversability": 1.0, "mu": 0.7},
+    {"id": 27, "name": "barrier", "prompts": ["barrier . barricade"], "color": [41, 121, 255], "traversability": 0.0, "mu": null},
+    {"id": 31, "name": "puddle", "prompts": ["puddle . pool"], "color": [134, 255, 239], "traversability": 0.15, "mu": 0.2},
+    {"id": 33, "name": "mud", "prompts": ["mud . soil"], "color": [99, 66, 34], "traversability": 0.2, "mu": 0.2},
+    {"id": 34, "name": "rubble", "prompts": ["rubble . debris . wreckage"], "color": [110, 22, 138], "traversability": 0.25, "mu": 0.5},
+    {"id": 40, "name": "gravel", "prompts": ["gravel . loose gravel"], "color": [140, 120, 100], "traversability": 0.6, "mu": 0.45},
+    {"id": 41, "name": "rock", "prompts": ["rock . boulder"], "color": [90, 90, 90], "traversability": 0.0, "mu": null},
+    {"id": 50, "name": "bench", "prompts": ["bench . park bench"], "color": [205, 133, 63], "traversability": 0.0, "mu": null},
+    {"id": 51, "name": "car", "prompts": ["car . parked car"], "color": [255, 215, 0], "traversability": 0.0, "mu": null},
+    {"id": 52, "name": "table", "prompts": ["table . picnic table"], "color": [160, 82, 45], "traversability": 0.0, "mu": null},
+    {"id": 53, "name": "sign", "prompts": ["sign . signpost"], "color": [255, 69, 0], "traversability": 0.0, "mu": null},
+    {"id": 54, "name": "door", "prompts": ["door . doorway"], "color": [139, 0, 139], "traversability": 0.0, "mu": null},
+    {"id": 55, "name": "wall", "prompts": ["wall"], "color": [128, 0, 0], "traversability": 0.0, "mu": null},
+    {"id": 56, "name": "trash can", "prompts": ["trash can . bin"], "color": [47, 79, 79], "traversability": 0.0, "mu": null}
+  ]
+}
