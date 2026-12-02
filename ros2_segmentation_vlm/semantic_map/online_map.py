@@ -414,18 +414,12 @@ class OnlineEmbeddingMap:
         self._block_cache.clear(); self._block_cache[key] = out
         return out
 
-    def score(self, prompt, mode="prob", classes=None):
-        """per-voxel score for a prompt. mode 'prob': P(prompt beats every competing class), 0..1
-        (classes that are near-synonyms of the prompt don't compete). 'cosine': raw similarity.
-        classes: free-text competing classes (e.g. an indoor list); default the ontology."""
-        F = self.features
-        if len(F) == 0:
-            return np.zeros(0, np.float32), []
+    def _prompt_prob(self, F, prompt, classes=None):
+        """rows of F (normalised embeddings) vs a prompt -> (P(prompt beats every competing class), cosine to the
+        prompt, dropped near-synonym classes). Softmax at temperature self.T over [prompt, each class]."""
         prompt = prompt.strip().lower()
         tq = self._text(self.onto[prompt].get("prompts", [prompt]) if prompt in self.onto else [prompt])
         t = (F @ tq.T).max(1)
-        if mode == "cosine":
-            return t.astype(np.float32), []
         names, Q, own = self._classes(vocab=classes)
         csim = np.array([(Q[own == k] @ tq.T).max() for k in range(len(names))])
         drop = {names[k] for k in np.nonzero(csim >= self.synonym)[0]} | ({prompt} if prompt in names else set())
@@ -437,7 +431,72 @@ class OnlineEmbeddingMap:
         logits = np.concatenate([t[:, None], neg], 1) * self.T
         logits -= logits.max(1, keepdims=True)
         p = np.exp(logits); p = p[:, 0] / p.sum(1)
-        return p.astype(np.float32), sorted(drop - {prompt})
+        return p.astype(np.float32), t.astype(np.float32), sorted(drop - {prompt})
+
+    def score(self, prompt, mode="prob", classes=None):
+        """per-voxel score for a prompt. mode 'prob': P(prompt beats every competing class), 0..1
+        (classes that are near-synonyms of the prompt don't compete). 'cosine': raw similarity.
+        classes: free-text competing classes (e.g. an indoor list); default the ontology."""
+        F = self.features
+        if len(F) == 0:
+            return np.zeros(0, np.float32), []
+        p, t, drop = self._prompt_prob(F, prompt, classes)
+        return (t if mode == "cosine" else p), drop
+
+    def detect(self, prompt, classes=None, t_block=0.3, min_blocks=5, gate=0.5, rank_T=None):
+        """Detections of a prompt, ranked. "Use both" rule:
+          1. candidate blocks: P(prompt beats the classes) >= t_block (lenient)
+          2. clusters: candidates touching on the grid (26-neighbours); fewer than min_blocks = noise
+          3. gate: the cluster's averaged embedding (weighted by how much each block was seen) must itself
+             reach P >= gate against the classes (absolute: if the thing isn't there, nothing passes)
+          4. rank: softmax ACROSS the surviving clusters of rank_T * cosine(cluster, prompt) -> p_rank, the
+             probability each one is "the one" (sums to 1; flat = unsure, check several)
+        Rows index the visible blocks (same order as points / centers / features).
+        Returns (list of dicts best first, per-block P)."""
+        F = self.features
+        if len(F) == 0:
+            return [], np.zeros(0, np.float32)
+        p, _, _ = self._prompt_prob(F, prompt, classes)
+        cand = np.nonzero(p >= t_block)[0]
+        if len(cand) == 0:
+            return [], p
+        vis = self.visible
+        ijk = self.ijk[:self.n][vis][cand]
+        w_all = self.wsum[:self.n][vis]
+        cells = {tuple(c): k for k, c in enumerate(ijk.tolist())}
+        seen, groups = set(), []
+        nb = [(a, b, c) for a in (-1, 0, 1) for b in (-1, 0, 1) for c in (-1, 0, 1) if (a, b, c) != (0, 0, 0)]
+        for c0 in cells:
+            if c0 in seen:
+                continue
+            seen.add(c0); stack, comp = [c0], []
+            while stack:
+                c = stack.pop(); comp.append(cells[c])
+                for d in nb:
+                    n2 = (c[0] + d[0], c[1] + d[1], c[2] + d[2])
+                    if n2 in cells and n2 not in seen:
+                        seen.add(n2); stack.append(n2)
+            if len(comp) >= min_blocks:
+                groups.append(cand[np.array(comp)])
+        if not groups:
+            return [], p
+        E = np.stack([(F[g] * w_all[g, None]).sum(0) for g in groups])
+        E /= np.maximum(np.linalg.norm(E, axis=1, keepdims=True), 1e-8)
+        pc, tc, _ = self._prompt_prob(E, prompt, classes)
+        keep = [k for k in range(len(groups)) if pc[k] >= gate]
+        if not keep:
+            return [], p
+        z = (rank_T or self.T) * tc[keep]
+        z = np.exp(z - z.max()); pr = z / z.sum()
+        C = self.centers
+        out = []
+        for j, k in enumerate(keep):
+            g = groups[k]
+            out.append(dict(rows=g, size=len(g), centroid=C[g].mean(0), lo=C[g].min(0) - self.voxel / 2,
+                            hi=C[g].max(0) + self.voxel / 2, p_gate=float(pc[k]), cos=float(tc[k]),
+                            p_rank=float(pr[j]), p_blocks=float(p[g].mean())))
+        out.sort(key=lambda d: -d["p_rank"])
+        return out, p
 
     # ------------------------------------------------------------------ io
     def save(self, out_dir, compress=True):

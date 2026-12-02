@@ -8,7 +8,8 @@ No conda needed (only ROS):
 
 At the prompt:
     chair                 look for "chair" (RViz recolours the map, matches = red boxes)
-    t 0.4                 threshold for the red matches (default 0.5)
+    t 0.4                 detection gate: a cluster's own probability must reach this (default 0.5)
+    set det_block 0.3     candidate blocks (lenient), set det_min 5 = smallest cluster, set det_rank_T 100
     mode cosine           score = raw cosine similarity (heatmap of the plain similarity)
     mode prob             score = probability the prompt beats the other classes (default)
     classes floor, wall, table, chair, mug     block classes (cosine matrix); "classes" alone = ontology
@@ -27,6 +28,7 @@ from rcl_interfaces.srv import SetParameters
 from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
+import json
 
 
 class Console(Node):
@@ -39,6 +41,14 @@ class Console(Node):
         self.create_subscription(PointCloud2, "/semantic_map/cloud", self.on_all, 1)
         self.legend = None
         self.create_subscription(String, "/semantic_map/legend", lambda m: setattr(self, "legend", m.data), 1)
+        self.dets, self.t_dets = None, 0.0
+        self.create_subscription(String, "/semantic_map/detections", self.on_dets, 1)
+
+    def on_dets(self, m):
+        try:
+            self.dets, self.t_dets = json.loads(m.data), time.time()
+        except ValueError:
+            pass
 
     def on_match(self, m):
         self.n_match, self.t_match = m.width * m.height, time.time()
@@ -76,6 +86,18 @@ def main():
             print("  " + (r.message if r else "mapper not running?"))
             continue
         head, _, rest = line.partition(" ")
+        if head == "set" and len(rest.split()) == 2:
+            name, val = rest.split()
+            try:
+                v = float(val)
+            except ValueError:
+                print("  set <param> <number>, e.g. set det_min 8"); continue
+            req = SetParameters.Request()
+            req.parameters = [Parameter(name=name, value=ParameterValue(type=ParameterType.PARAMETER_DOUBLE, double_value=v))]
+            r = node.call("/semantic_mapper/set_parameters", SetParameters, req)
+            ok = r is not None and all(x.successful for x in r.results)
+            print(f"  {name} = {v}" if ok else f"  couldn't set {name} (mapper running? int params: give e.g. 8.0)")
+            continue
         if head == "mode":
             if rest.strip() not in ("cosine", "prob"):
                 print("  mode cosine | mode prob"); continue
@@ -120,12 +142,19 @@ def main():
             continue
         t0 = time.time()
         node.pub.publish(String(data=line))
-        while time.time() - t0 < 4 and node.t_match < t0 + 0.05:   # wait for the recoloured map
+        while time.time() - t0 < 4 and not (node.t_dets > t0 + 0.05 and node.dets and node.dets.get("prompt") == line):
             time.sleep(0.05)
-        if node.t_match > t0:
-            print(f"  {node.n_match} of {node.n_all} points match \"{line}\"")
-        else:
+        d = node.dets if (node.t_dets > t0 and node.dets and node.dets.get("prompt") == line) else None
+        if d is None:
             print("  sent (no answer from the mapper yet: is it running?)")
+        elif not d["detections"]:
+            print(f"  no detections of \"{line}\" (no cluster passes the gate; try t 0.4)")
+        else:
+            print(f"  {len(d['detections'])} detection(s) of \"{line}\":")
+            for x in d["detections"][:8]:
+                c = x["centroid"]
+                print(f"   #{x['rank']}  p {x['p_rank']:.2f}  gate {x['p_gate']:.2f}  {x['size']} blocks  "
+                      f"at ({c[0]:.1f}, {c[1]:.1f}, {c[2]:.1f})")
     node.destroy_node()
     rclpy.shutdown()
 

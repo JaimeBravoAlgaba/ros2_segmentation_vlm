@@ -142,6 +142,15 @@ Visualization Manager:
         Depth: 1
       Color: 255; 255; 255
       Line Style: Lines
+    - Class: rviz_default_plugins/MarkerArray
+      Name: "detections: ranked boxes"
+      Enabled: true
+      Topic:
+        Value: /semantic_map/detection_markers
+        Depth: 1
+        Durability Policy: Volatile
+        Reliability Policy: Reliable
+        History Policy: Keep Last
     - Class: rviz_default_plugins/Path
       Name: "plan: path to prompt (plan only)"
       Enabled: true

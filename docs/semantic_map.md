@@ -36,6 +36,12 @@ config/semantic_map_ontology.json
 - **Consultas**: `prob` (por defecto) = probabilidad softmax de que la consulta gane a las demás clases; en rojo
   los bloques ≥ 0.5. `cosine` = similitud coseno pura. `/semantic_map/heat` colorea todos los bloques por su
   puntuación (azul bajo, rojo alto), estirado al rango de cada consulta.
+- **Detecciones** (qué cuenta como "la silla"): (1) bloques candidatos con P ≥ `det_block` (0.3, permisivo);
+  (2) se agrupan los que se tocan en la rejilla y se descartan grupos de menos de `det_min` (5) bloques;
+  (3) **filtro absoluto**: el embedding medio del grupo debe llegar a P ≥ `threshold` (0.5, `t` en la consola)
+  frente a las clases; si el objeto no está, no pasa nada; (4) **ranking**: softmax *entre* los grupos que pasan
+  (temperatura `det_rank_T` 100), la probabilidad de que cada uno sea "el bueno". En RViz: cajas con etiqueta
+  "#1 chair 0.82"; `/semantic_map/detections` (JSON); el planificador va al #1 y `next` pasa al siguiente.
 - **Filtro de ocupación** (log-odds, estilo OctoMap): cada vista que ve una superficie en el bloque suma +0.85,
   cada vista que ve *a través* de él (la profundidad cae claramente detrás) suma −0.6, acotado a [−2, 2]. Se muestra
   por encima de 1.0 (2 vistas) y se borra por debajo de −0.5. Quita el ruido, y las personas u objetos que se han
@@ -97,8 +103,9 @@ Con otra cámara o un simulador: `link:=false robot_odom:=false rgb_topic:=... d
 ## Consola
 
 ```text
-chair                 consulta (RViz se recolorea; coincidencias en rojo)
-t 0.4                 umbral
+chair                 consulta: lista de detecciones ordenadas (#1 rojo, #2 naranja, #3 amarillo)
+t 0.4                 filtro de los grupos (P mínima)
+set det_min 8         otros parámetros de detección (det_block, det_rank_T)
 mode cosine | prob    puntuación: coseno puro o probabilidad frente a las clases
 classes floor, wall   clases de los bloques
 legend                colores de las clases y número de bloques
@@ -110,7 +117,7 @@ save | clear | quit
 
 Rejilla de 10 cm a partir de los bloques: entre 12 y 55 cm sobre el suelo = obstáculo (inflado 35 cm + 30 cm de
 coste extra), a la altura del suelo = transitable, sin ver = no se usa salvo que no haya otra ruta (lo avisa).
-Objetivo: los bloques que coinciden, agrupados; si están a ras de suelo, el objetivo está encima; si no, a 1 m
+Objetivo: las detecciones del mapa, por orden (`next` / `prev` para cambiar); si están a ras de suelo, el objetivo está encima; si no, a 1 m
 (`standoff`) mirándolos. Se replanifica cada 2 s. No envía nada al robot.
 
 ## Parámetros principales del nodo del mapa
@@ -129,6 +136,6 @@ Objetivo: los bloques que coinciden, agrupados; si están a ras de suelo, el obj
 
 ## Pendiente
 
-- Criterio de detección: normalizar la puntuación por consulta y descartar detecciones de 1-2 bloques.
+- Afinar el criterio de detección en datos reales; SAM3 para verificar los candidatos (precisión).
 - Ejecutar la ruta en el Go2 (puente `cmd_vel` -> modo sport, capa de seguridad).
 - Re-fusionar con las poses corregidas de RTAB-Map tras un cierre de lazo (paredes fantasma *detrás* de las reales).

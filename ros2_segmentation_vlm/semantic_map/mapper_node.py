@@ -169,7 +169,10 @@ class SemanticMapper(Node):
         self.weight = P("weight", "pixel")                     # pixel | view | view_depth (see online_map.py)
         self.max_weight = P("max_weight", 0.0)                 # forget beyond ~this many views per voxel (0 = never)
         self.prompt = P("prompt", "")
-        self.threshold = P("threshold", 0.5)
+        self.threshold = P("threshold", 0.5)                   # detection gate: a cluster's own P must reach this
+        self.det_block = P("det_block", 0.3)                   # candidate blocks: P >= this (lenient)
+        self.det_min = P("det_min", 5)                         # clusters smaller than this (blocks) = noise
+        self.det_rank_T = P("det_rank_T", 100.0)               # temperature of the softmax ACROSS clusters (ranking)
         self.mode = P("mode", "prob")                          # prob | cosine
         self.render = P("render", "blocks")                    # blocks: clouds at grid-cell centres (cubes) | points
         self.classes = parse_classes(P("classes", ""))         # block classes, comma-separated ("" = ontology)
@@ -219,6 +222,10 @@ class SemanticMapper(Node):
         self.pub_match = self.create_publisher(PointCloud2, "/semantic_map/matches", 1)
         self.pub_heat = self.create_publisher(PointCloud2, "/semantic_map/heat", 1)
         self.pub_info = self.create_publisher(String, "/semantic_map/score_info", 1)   # which prompt the clouds show
+        self.pub_dets = self.create_publisher(String, "/semantic_map/detections", 1)   # ranked detections, JSON
+        from visualization_msgs.msg import MarkerArray
+        self.pub_det_mk = self.create_publisher(MarkerArray, "/semantic_map/detection_markers", 1)
+        self.dets, self.dets_msg, self.det_markers = [], None, None
         self.score_info = None
         self.pub_kf = self.create_publisher(PoseArray, "/semantic_map/keyframes", 1)
         self.pub_blocks = self.create_publisher(PointCloud2, "/semantic_map/blocks", 1)
@@ -240,6 +247,8 @@ class SemanticMapper(Node):
                 self.set_prompt(p.value, from_param=True)
             elif p.name == "threshold":
                 self.set_threshold(p.value, from_param=True)
+            elif p.name in ("det_block", "det_min", "det_rank_T"):
+                setattr(self, p.name, float(p.value)); self.dirty = True
             elif p.name == "mode":
                 self.mode, self.dirty = p.value, True
             elif p.name == "classes":
@@ -254,6 +263,8 @@ class SemanticMapper(Node):
 
     def set_prompt(self, text, from_param=False):
         self.prompt, self.dirty = text.strip(), True
+        self.dets, self.dets_msg = [], None
+        self.det_markers = self.detection_markers([])           # clears the boxes in RViz
         self.get_logger().info(f'prompt: "{self.prompt}"' if self.prompt else "prompt cleared")
 
     def set_threshold(self, t, from_param=False):
@@ -423,15 +434,33 @@ class SemanticMapper(Node):
                 blocks = None
                 if self.pub_blocks.get_subscription_count() > 0 or self.pub_legend.get_subscription_count() > 0:
                     blocks = self.map.classify_blocks(self.classes or None)
-                key = (self.prompt, self.mode, tuple(self.classes), self.map.n, len(self.map.keyframes))
+                key = (self.prompt, self.mode, tuple(self.classes), self.map.n, len(self.map.keyframes),
+                       self.threshold, self.det_block, self.det_min, self.det_rank_T)
                 if self.prompt and key != self.score_key:
                     self.scores, dropped = self.map.score(self.prompt, self.mode, self.classes or None)
+                    self.dets, _ = self.map.detect(self.prompt, self.classes or None, t_block=self.det_block,
+                                                   min_blocks=int(self.det_min), gate=self.threshold,
+                                                   rank_T=self.det_rank_T)
                     self.score_key = key
-                    hit = (self.scores >= self.threshold).sum()
+                    hit = sum(d["size"] for d in self.dets)
                     import json
                     self.score_info = String(data=json.dumps({"prompt": self.prompt, "mode": self.mode,
                                                               "threshold": self.threshold, "blocks": int(len(pts)),
-                                                              "matches": int(hit), "keyframes": len(self.map.keyframes)}))
+                                                              "matches": int(hit), "detections": len(self.dets),
+                                                              "keyframes": len(self.map.keyframes)}))
+                    self.dets_msg = String(data=json.dumps({"prompt": self.prompt, "frame": self.map_frame, "detections": [
+                        {"rank": i + 1, "size": d["size"], "centroid": [round(float(x), 3) for x in d["centroid"]],
+                         "lo": [round(float(x), 3) for x in d["lo"]], "hi": [round(float(x), 3) for x in d["hi"]],
+                         "p_gate": round(d["p_gate"], 3), "p_rank": round(d["p_rank"], 3), "cos": round(d["cos"], 4)}
+                        for i, d in enumerate(self.dets)]}))
+                    self.det_markers = self.detection_markers(self.dets)
+                    if self.dets:
+                        self.get_logger().info(f'"{self.prompt}": {len(self.dets)} detection(s): ' + ", ".join(
+                            f"#{i + 1} p {d['p_rank']:.2f} (gate {d['p_gate']:.2f}, {d['size']} blocks)"
+                            for i, d in enumerate(self.dets[:5])))
+                    else:
+                        self.get_logger().info(f'"{self.prompt}": no detections (no cluster of {int(self.det_min)}+ '
+                                               f"blocks reaches {self.threshold:.2f})")
                     lo, med, hi = np.percentile(self.scores, [2, 50, 98]) if len(self.scores) else (0, 0, 0)
                     self.get_logger().info(f'"{self.prompt}" ({self.mode}): {hit} / {len(pts)} points >= {self.threshold:.2f}; '
                                            f"score p2 {lo:.3f} | median {med:.3f} | p98 {hi:.3f} | max {self.scores.max():.3f}"
@@ -440,7 +469,16 @@ class SemanticMapper(Node):
                 self.dirty = False
             s = self.scores if (self.prompt and self.scores is not None and len(self.scores) == len(pts)) \
                 else np.zeros(len(pts), np.float32)
-            m = s >= self.threshold if self.prompt else np.zeros(len(pts), bool)
+            # red matches = the blocks of the detections, coloured by rank (#1 red, #2 orange, #3 yellow, rest pink),
+            # intensity = rank (1, 2, ...) so the planner can tell the clusters apart
+            m = np.zeros(len(pts), bool)
+            rank = np.zeros(len(pts), np.float32)
+            if self.prompt and self.dets and len(s):
+                for i, d in enumerate(self.dets):
+                    r = d["rows"][d["rows"] < len(pts)]
+                    m[r] = True; rank[r] = i + 1
+            rank_col = np.array([(0, 0, 0), (255, 30, 30), (255, 150, 0), (255, 230, 0), (255, 120, 200)], np.uint8)
+            mcol = rank_col[np.minimum(rank, 4).astype(int)]
             # heatmap: every block coloured by its score, stretched to this prompt's own 2nd-98th percentile
             # (blue = low, red = high); intensity keeps the raw score
             if self.prompt and len(s):
@@ -448,7 +486,7 @@ class SemanticMapper(Node):
                 heat = make_cloud(pts, s, turbo((s - lo) / max(hi - lo, 1e-6)), self.map_frame, None)
             else:
                 heat = make_cloud(pts[:0], s[:0], cols[:0], self.map_frame, None)
-            self.msgs = (make_cloud(pts, s, cols, self.map_frame, None), make_cloud(pts[m], s[m], cols[m], self.map_frame, None),
+            self.msgs = (make_cloud(pts, s, cols, self.map_frame, None), make_cloud(pts[m], rank[m], mcol[m], self.map_frame, None),
                          self.keyframe_msg(kfs), heat)
             if blocks is not None:
                 names, label, conf, margin, _ = blocks
@@ -468,11 +506,44 @@ class SemanticMapper(Node):
             pub.publish(msg)
         if self.score_info is not None and self.prompt:
             self.pub_info.publish(self.score_info)
+        if self.dets_msg is not None and self.prompt:
+            self.pub_dets.publish(self.dets_msg)
+        if self.det_markers is not None:
+            for mk in self.det_markers.markers:
+                mk.header.stamp = stamp
+            self.pub_det_mk.publish(self.det_markers)
         if self.blocks_msg is not None:
             self.blocks_msg.header.stamp = stamp
             self.pub_blocks.publish(self.blocks_msg)
         if self.legend_msg is not None:
             self.pub_legend.publish(self.legend_msg)
+
+    def detection_markers(self, dets):
+        """a see-through box + a label "#1 chair 0.82" per detection (deletes the previous ones first)"""
+        from visualization_msgs.msg import Marker, MarkerArray
+        ma = MarkerArray()
+        clear = Marker(); clear.header.frame_id = self.map_frame; clear.action = Marker.DELETEALL
+        ma.markers.append(clear)
+        cols = [(1.0, 0.12, 0.12), (1.0, 0.6, 0.0), (1.0, 0.9, 0.0), (1.0, 0.47, 0.78)]
+        for i, d in enumerate(dets[:10]):
+            c = cols[min(i, 3)]
+            box = Marker(); box.header.frame_id = self.map_frame; box.ns, box.id = "detections", 2 * i
+            box.type, box.action = Marker.CUBE, Marker.ADD
+            ctr, size = (d["lo"] + d["hi"]) / 2, d["hi"] - d["lo"]
+            box.pose.position.x, box.pose.position.y, box.pose.position.z = map(float, ctr)
+            box.pose.orientation.w = 1.0
+            box.scale.x, box.scale.y, box.scale.z = map(float, np.maximum(size, 0.05))
+            box.color.r, box.color.g, box.color.b, box.color.a = (*c, 0.25)
+            txt = Marker(); txt.header.frame_id = self.map_frame; txt.ns, txt.id = "detections", 2 * i + 1
+            txt.type, txt.action = Marker.TEXT_VIEW_FACING, Marker.ADD
+            txt.pose.position.x, txt.pose.position.y = float(ctr[0]), float(ctr[1])
+            txt.pose.position.z = float(d["hi"][2] + 0.15)
+            txt.pose.orientation.w = 1.0
+            txt.scale.z = 0.15
+            txt.color.r, txt.color.g, txt.color.b, txt.color.a = (*c, 1.0)
+            txt.text = f"#{i + 1} {self.prompt} {d['p_rank']:.2f}"
+            ma.markers.append(box); ma.markers.append(txt)
+        return ma
 
     def keyframe_msg(self, kfs):
         pa = PoseArray(); pa.header.frame_id = self.map_frame

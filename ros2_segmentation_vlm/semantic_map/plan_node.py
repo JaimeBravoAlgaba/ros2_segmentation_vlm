@@ -9,7 +9,8 @@ the robot (no /cmd_vel, no Nav2 goals). The path, goal and the grid it planned o
 
 At the prompt:
     chair                 plan to the nearest chair (sets the mapper's prompt too)
-    pick biggest          which blob: nearest (default, by path length) | biggest | farthest
+    next / prev           go for the next / previous detection in the mapper's ranking (default: #1)
+    pick nearest          instead of the ranking: nearest (by path length) | biggest | farthest | rank
     standoff 1.2          stop this far (m) from objects (things you can walk on: the goal is ON them)
     unknown on            allow planning through space the camera hasn't seen yet (off by default;
                           when no path exists without it, the planner says so and tries once with it)
@@ -24,8 +25,9 @@ How it plans (one map frame, metres):
             clearance above the floor = obstacle; a block at floor height = walkable floor; nothing = unknown.
             The robot's own footprint (the camera can't see under it) counts as floor.
             Obstacles are inflated by `inflate` m (no-go) plus a `soft` m band that costs extra.
-  target    the matching blocks (/semantic_map/matches, the mapper's red ones) grouped into blobs; blobs under
-            min_blocks are noise. A blob at floor height (a rug, a floor patch) is walkable: the goal is on it.
+  target    the mapper's ranked detections (/semantic_map/matches, intensity = rank; see detect() in
+            online_map.py: lenient candidate blocks -> clusters -> each cluster gated on its own probability ->
+            softmax across clusters). Default: the best reachable one; `next` steps down the ranking. A blob at floor height (a rug, a floor patch) is walkable: the goal is on it.
             Anything else (chair, door, person): the goal is a free cell `standoff` m from it, facing it.
   path      Dijkstra from the robot over the grid, the reachable goal picked by `pick`, then shortcut where
             the straight line is clear.
@@ -189,14 +191,20 @@ def blobs(points, cell, min_blocks=5):
     return out
 
 
-def plan(all_points, target_points, robot_xyz, base_height=0.30, cell=0.1, standoff=1.0, pick="nearest",
-         allow_unknown=False, min_blocks=5, walk_tol=0.10, **grid_kw):
-    """-> dict(ok, msg, path (N,2), goal (x, y, yaw), floor_z, grid, blob (points), info)"""
+def plan(all_points, target_points, robot_xyz, base_height=0.30, cell=0.1, standoff=1.0, pick="rank",
+         allow_unknown=False, min_blocks=5, walk_tol=0.10, groups=None, rank_from=0, **grid_kw):
+    """-> dict(ok, msg, path (N,2), goal (x, y, yaw), floor_z, grid, blob (points), rank, info)
+    groups: index arrays into target_points, best first (the mapper's ranked detections); without them, the
+    target blocks are grouped here. pick: rank (the best reachable detection from rank_from on) | nearest
+    (by path) | biggest | farthest"""
     rxy = np.asarray(robot_xyz[:2], float)
     fz = floor_height(all_points, robot_xyz[2] - base_height) if len(all_points) else robot_xyz[2] - base_height
     g = Grid(all_points, rxy, fz, cell=cell, **grid_kw)
     out = {"ok": False, "grid": g, "floor_z": fz, "path": None, "goal": None, "blob": None}
-    groups = blobs(target_points, cell, min_blocks)
+    if groups is None:
+        groups = blobs(target_points, cell, min_blocks)
+        if pick == "rank":
+            pick = "nearest"
     if not groups:
         out["msg"] = f"no matches big enough ({len(target_points)} matching blocks, need blobs of {min_blocks}+)"
         return out
@@ -206,7 +214,7 @@ def plan(all_points, target_points, robot_xyz, base_height=0.30, cell=0.1, stand
         cost = g.cost_grid(unk)
         cost[start[1], start[0]] = 1.0                       # where the robot stands is always allowed
         dist, parent = g.dijkstra(tuple(start), cost)
-        cands = []
+        cands, cands_rank = [], []
         for b in groups:
             P = target_points[b]
             walk = np.median(np.abs(P[:, 2] - fz)) <= walk_tol
@@ -221,6 +229,7 @@ def plan(all_points, target_points, robot_xyz, base_height=0.30, cell=0.1, stand
                 yy, xx = np.mgrid[lo[1]:hi[1], lo[0]:hi[0]]
                 ij = np.stack([xx.ravel(), yy.ravel()], 1)
                 if len(ij) == 0:
+                    cands_rank.append(1)
                     continue
                 c = g.to_xy(ij)
                 S = P[:, :2][np.random.default_rng(0).choice(len(P), min(len(P), 400), replace=False)]
@@ -231,14 +240,19 @@ def plan(all_points, target_points, robot_xyz, base_height=0.30, cell=0.1, stand
             ok = np.isfinite(d)
             if ok.any():
                 k = int(np.argmin(np.where(ok, d, np.inf)))
-                cands.append(dict(blob=b, walk=walk, cen=cen, goal=tuple(ij[k]), cost=float(d[k]), size=len(b)))
+                cands.append(dict(blob=b, walk=walk, cen=cen, goal=tuple(ij[k]), cost=float(d[k]), size=len(b),
+                                  rank=len(cands_rank)))
+            cands_rank.append(1)
         if cands:
             break
     if not cands:
         out["msg"] = (f"{len(groups)} blob(s) found but none reachable"
                       + ("" if allow_unknown else " (even through unseen space)"))
         return out
-    if pick == "biggest":
+    if pick == "rank":
+        later = [c for c in cands if c["rank"] >= rank_from]
+        c = min(later or cands, key=lambda c: c["rank"])
+    elif pick == "biggest":
         c = max(cands, key=lambda c: c["size"])
     elif pick == "farthest":
         c = max(cands, key=lambda c: c["cost"])
@@ -266,8 +280,9 @@ def plan(all_points, target_points, robot_xyz, base_height=0.30, cell=0.1, stand
         yaw = math.atan2(c["cen"][1] - gy, c["cen"][0] - gx)   # face the thing
     length = float(np.sum(np.linalg.norm(np.diff(path, axis=0), axis=1))) if len(path) > 1 else 0.0
     used_unknown = bool(np.any(g.state[np.array(cells)[:, 1], np.array(cells)[:, 0]] == UNKNOWN))
-    out.update(ok=True, path=path, goal=(gx, gy, yaw), blob=target_points[c["blob"]],
-               msg=(f"{len(groups)} blob(s), chose {pick} ({c['size']} blocks, "
+    out.update(ok=True, path=path, goal=(gx, gy, yaw), blob=target_points[c["blob"]], rank=c["rank"],
+               msg=(f"{len(groups)} candidate(s), chose " + (f"#{c['rank'] + 1}" if pick == "rank" else pick)
+                    + f" ({c['size']} blocks, "
                     f"{'walkable: goal on it' if c['walk'] else f'goal {standoff:.1f} m off, facing it'}); "
                     f"path {length:.1f} m, {len(path)} waypoints"
                     + ("; CROSSES UNSEEN SPACE" if used_unknown else "")))
@@ -276,12 +291,15 @@ def plan(all_points, target_points, robot_xyz, base_height=0.30, cell=0.1, stand
 
 # ------------------------------------------------------------------ ROS node
 
-def cloud_xyz(msg):
+def cloud_xyz(msg, with_intensity=False):
     off = {f.name: f.offset for f in msg.fields}
     if msg.width * msg.height == 0:
-        return np.zeros((0, 3), np.float32)
+        z = np.zeros((0, 3), np.float32)
+        return (z, np.zeros(0, np.float32)) if with_intensity else z
     a = np.frombuffer(msg.data, np.uint8).reshape(-1, msg.point_step)
-    return np.stack([a[:, off[k]:off[k] + 4].copy().view(np.float32)[:, 0] for k in ("x", "y", "z")], 1)
+    col = lambda k: a[:, off[k]:off[k] + 4].copy().view(np.float32)[:, 0]
+    xyz = np.stack([col(k) for k in ("x", "y", "z")], 1)
+    return (xyz, col("intensity")) if with_intensity else xyz
 
 
 def main():
@@ -306,7 +324,8 @@ def main():
                            standoff=float(P("standoff", 1.0)), min_blocks=int(P("min_blocks", 5)),
                            step=float(P("step", 0.12)), clearance=float(P("clearance", 0.55)),
                            inflate=float(P("inflate", 0.35)), soft=float(P("soft", 0.30)))
-            self.pick, self.allow_unknown = P("pick", "nearest"), bool(P("unknown", False))
+            self.pick, self.allow_unknown = P("pick", "rank"), bool(P("unknown", False))
+            self.rank_from = 0                                 # `next` / `prev` step through the ranking
             self.replan_period = float(P("replan_period", 2.0))
             self.all = self.match = None
             self.info, self.prompt, self.want_plan, self.last_msg = None, "", False, ""
@@ -350,6 +369,7 @@ def main():
         def set_prompt(self, text):
             with self.lock:
                 self.prompt, self.info, self.want_plan, self.plan_at = text, None, False, None
+                self.rank_from = 0
                 self.last_msg = ""
             self.pub_prompt.publish(String(data=text))
 
@@ -369,8 +389,13 @@ def main():
             if r is None:
                 self.say(f"no pose: TF {self.map_frame} -> {self.base_frame} missing (is RTAB-Map tracking?)")
                 return
-            A, M = cloud_xyz(self.all), cloud_xyz(self.match)
-            res = plan(A, M, r, pick=self.pick, allow_unknown=self.allow_unknown, **self.kw)
+            A = cloud_xyz(self.all)
+            M, rank = cloud_xyz(self.match, with_intensity=True)
+            # the mapper's matches = its ranked detections; intensity = rank (1 = best)
+            ranks = sorted({int(x) for x in np.round(rank) if x >= 1})
+            groups = [np.nonzero(np.round(rank) == k)[0] for k in ranks] if ranks else None
+            res = plan(A, M, r, pick=self.pick, allow_unknown=self.allow_unknown, groups=groups,
+                       rank_from=self.rank_from, **self.kw)
             self.publish(res)
             self.say(f'"{self.prompt}": ' + res["msg"])
 
@@ -444,7 +469,10 @@ def main():
             node.clear(); print("  cleared"); continue
         if line == "replan":
             node.want_plan = True; continue
-        if head == "pick" and rest in ("nearest", "biggest", "farthest"):
+        if line in ("next", "prev"):
+            node.rank_from = max(0, node.rank_from + (1 if line == "next" else -1)); node.pick = "rank"
+            node.want_plan = True; print(f"  going for detection #{node.rank_from + 1}"); continue
+        if head == "pick" and rest in ("rank", "nearest", "biggest", "farthest"):
             node.pick = rest; node.want_plan = True; print(f"  pick {rest}"); continue
         if head == "standoff":
             try:
