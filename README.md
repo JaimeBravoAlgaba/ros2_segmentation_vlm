@@ -35,6 +35,8 @@ ros2_segmentation_vlm/
   ros2_traversability_node.py     # nube semantica -> OccupancyGrid
   segmentation_protocol.py        # protocolo NPZ sobre TCP
   semantic_classes.py             # carga/validacion de clases semanticas
+  semantic_map/                   # mapa de bloques con embeddings, consultas, planificador (docs/semantic_map.md)
+  robot_link/                     # enlace robot <-> PC por Wi-Fi (RGB-D comprimido + odometria)
   server/
     segmentation_server.py        # servidor TCP de inferencia
     inference/sam3.py             # backend SAM3
@@ -198,6 +200,20 @@ ros2 launch ros2_segmentation_vlm semantics.launch.py \
   traversability_map_topic:=/semantics/map/traversability \
   traversability_resolution:=0.10
 ```
+
+## Lanzamiento: mapa semantico de bloques (vocabulario abierto)
+
+Mapa 3D en vivo con embeddings de Perception Encoder por bloque: consultas con cualquier palabra, clases por
+matriz de cosenos, filtro de ocupacion (quita ruido y lo que se ha movido) y rutas hasta la consulta (solo
+planifica). Incluye el enlace robot-PC por Wi-Fi para el Go2 (RGB-D comprimido + odometria del robot).
+
+```bash
+ros2 launch ros2_segmentation_vlm semantic_map.launch.py cam_x:=0.30 cam_z:=0.08
+ros2 run ros2_segmentation_vlm semantic_map_console
+ros2 run ros2_segmentation_vlm semantic_map_planner
+```
+
+Detalles, lado del robot y parametros: `docs/semantic_map.md`.
 
 ## Ejecucion directa de nodos
 
